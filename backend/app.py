@@ -529,7 +529,7 @@ def analyze():
         "category": category,
         "detected_keywords": detected_keywords,
         "reasons": reasons,
-        recommendation": recommendation,
+        "recommendation": recommendation,
         "url_results": url_results,
         "url_points": url_points
 
