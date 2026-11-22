@@ -2,6 +2,8 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import re
+import ipaddress
+from urllib.parse import urlparse
 
 app = Flask(__name__)
 CORS(app)
@@ -85,6 +87,152 @@ URL_PATTERN = r'https?://[^\s<>"\']+|www\.[^\s<>"\']+'
 
 
 # ==============================
+# URL Detection Settings
+# ==============================
+
+URL_SHORTENERS = [
+    "bit.ly",
+    "tinyurl.com",
+    "t.co",
+    "goo.gl",
+    "is.gd",
+    "cutt.ly",
+    "shorturl.at",
+    "buff.ly"
+]
+
+
+# ==============================
+# Analyze URL Structure
+# ==============================
+
+def analyze_urls(message):
+
+    urls = re.findall(URL_PATTERN, message)
+
+    url_results = []
+    total_url_points = 0
+
+    for raw_url in urls:
+
+        # Remove punctuation attached to the URL
+        url = raw_url.rstrip(".,!?;:)]}")
+
+        # Add a scheme to www links so Python can parse them
+        if url.startswith("www."):
+            url = "http://" + url
+
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+
+        findings = []
+        url_points = 0
+
+        if not hostname:
+            continue
+
+        hostname = hostname.lower()
+
+        # IP address instead of a domain name
+        try:
+            ipaddress.ip_address(hostname)
+
+            findings.append(
+                "Website uses an IP address instead of a domain name"
+            )
+            url_points += 15
+
+        except ValueError:
+            pass
+
+        # URL shortening service
+        if hostname in URL_SHORTENERS:
+
+            findings.append(
+                "Uses a URL shortening service"
+            )
+            url_points += 15
+
+        # HTTP instead of HTTPS
+        if parsed.scheme.lower() == "http":
+
+            findings.append(
+                "Link does not use HTTPS"
+            )
+            url_points += 5
+
+        # Username or password embedded in URL
+        if parsed.username is not None or parsed.password is not None:
+
+            findings.append(
+                "URL contains unexpected login information formatting"
+            )
+            url_points += 20
+
+        # Encoded domain characters
+        if "xn--" in hostname:
+
+            findings.append(
+                "Domain contains encoded characters"
+            )
+            url_points += 10
+
+        # Large subdomain structure
+        domain_parts = hostname.split(".")
+
+        if len(domain_parts) >= 5:
+
+            findings.append(
+                "Domain has an unusually long subdomain structure"
+            )
+            url_points += 10
+
+        # Unusual port number
+        try:
+            port = parsed.port
+
+            if port is not None and port not in [80, 443]:
+
+                findings.append(
+                    "URL uses a non-standard port"
+                )
+                url_points += 10
+
+        except ValueError:
+
+            findings.append(
+                "URL contains an invalid port format"
+            )
+            url_points += 10
+
+        # Unusually long URL
+        if len(url) > 150:
+
+            findings.append(
+                "URL is unusually long"
+            )
+            url_points += 5
+
+        # Limit the score for each URL
+        url_points = min(url_points, 35)
+
+        total_url_points += url_points
+
+        url_results.append({
+
+            "url": url,
+            "risk_score": url_points,
+            "findings": findings
+
+        })
+
+    # Limit total URL contribution to the message score
+    total_url_points = min(total_url_points, 40)
+
+    return url_results, total_url_points
+
+
+# ==============================
 # Analyze Messages
 # ==============================
 
@@ -94,13 +242,23 @@ def analyze():
     data = request.get_json(silent=True)
 
     if not data:
+
         return jsonify({
             "error": "No message received"
         }), 400
 
-    message = data.get("message", "").strip().lower()
+    message = data.get("message", "")
+
+    if not isinstance(message, str):
+
+        return jsonify({
+            "error": "Message must be text"
+        }), 400
+
+    message = message.strip().lower()
 
     if not message:
+
         return jsonify({
             "error": "Please enter a message to analyze"
         }), 400
@@ -121,7 +279,7 @@ def analyze():
             detected_keywords.append(indicator)
 
             reasons.append(
-                f"{indicator} detected (+{points})"
+                f"{indicator} detected (+ {points})"
             )
 
     # ------------------------------
@@ -152,21 +310,31 @@ def analyze():
     # URL Detection
     # ------------------------------
 
-    has_url = bool(re.search(URL_PATTERN, message))
+    url_results, url_points = analyze_urls(message)
+
+    has_url = len(url_results) > 0
 
     if has_url:
 
-        risk_score += 8
+        risk_score += url_points
 
         reasons.append(
-            "Contains a website link (+8)"
+            f"URL analysis detected warning signs (+{url_points})"
         )
+
+        for url_result in url_results:
+
+            for finding in url_result["findings"]:
+
+                reasons.append(
+                    f"URL warning: {finding}"
+                )
 
     # ==============================
     # Behavioral Scam Detection
     # ==============================
 
-    # Verification + Link
+    # Verification request + link
     if (
         has_url
         and (
@@ -182,7 +350,7 @@ def analyze():
             "Website link combined with a verification request (+20)"
         )
 
-    # Account Threat + Urgency
+    # Account threat + urgency
     account_threat = (
         "suspend" in message
         or "locked" in message
@@ -207,7 +375,7 @@ def analyze():
             "Account threat combined with urgency (+15)"
         )
 
-    # Login Alert + Verification + Link
+    # Login alert + verification + link
     login_alert = (
         "login attempt" in message
         or "sign in attempt" in message
@@ -229,7 +397,7 @@ def analyze():
             "Login alert, verification request, and link combined (+20)"
         )
 
-    # Money + Urgency Scam
+    # Money + urgency
     if (
         "money" in message
         and (
@@ -244,7 +412,7 @@ def analyze():
             "Urgent money request pattern detected (+25)"
         )
 
-    # Gift Card Scam
+    # Gift card payment pattern
     if (
         "gift card" in message
         and (
@@ -260,7 +428,7 @@ def analyze():
         )
 
     # ------------------------------
-    # Cap Score
+    # Cap Risk Score
     # ------------------------------
 
     risk_score = min(risk_score, 100)
@@ -361,7 +529,9 @@ def analyze():
         "category": category,
         "detected_keywords": detected_keywords,
         "reasons": reasons,
-        "recommendation": recommendation
+        recommendation": recommendation,
+        "url_results": url_results,
+        "url_points": url_points
 
     })
 
@@ -381,7 +551,6 @@ def report():
             "error": "No report data received"
         }), 400
 
-    # Accept both field names to work with different frontend versions
     scam_type = data.get("scam_type") or data.get("type") or ""
     description = data.get("description", "")
 
@@ -448,4 +617,4 @@ if __name__ == "__main__":
         port=port
     )
 
-# Had Help From ChatGPT to write this code.
+# Had some help with chatgpt. But Overall logic and code was made by Krish
